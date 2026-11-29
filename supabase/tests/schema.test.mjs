@@ -7,6 +7,8 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 const root = fileURLToPath(new URL('../..', import.meta.url));
 const migration = readFileSync(`${root}/supabase/migrations/20261118000000_init.sql`, 'utf8');
+const attachmentsMigration = readFileSync(`${root}/supabase/migrations/20261120000000_chat_attachments.sql`, 'utf8');
+const teamMigration = readFileSync(`${root}/supabase/migrations/20261128000000_dates_activity_bin_team.sql`, 'utf8');
 const seed = readFileSync(`${root}/supabase/seed.sql`, 'utf8');
 
 const db = new PGlite();
@@ -22,12 +24,23 @@ await db.exec(`
   grant usage on schema auth to authenticated, anon;
   grant execute on function auth.uid() to authenticated, anon;
   create publication supabase_realtime;
+  create schema storage;
+  create table storage.buckets (id text primary key, name text, public boolean, file_size_limit bigint, allowed_mime_types text[]);
+  create table storage.objects (id uuid primary key default gen_random_uuid(), bucket_id text references storage.buckets(id), name text, owner_id text default auth.uid()::text);
+  alter table storage.objects enable row level security;
+  create function storage.foldername(name text) returns text[] language sql immutable as
+    $$ select (string_to_array(name, '/'))[1:array_length(string_to_array(name, '/'), 1) - 1] $$;
+  grant usage on schema storage to authenticated, anon;
+  grant all on storage.objects to authenticated;
+  grant select on storage.buckets to authenticated;
   grant usage on schema public to authenticated, anon;
   alter default privileges in schema public grant all on tables to authenticated, anon;
   alter default privileges in schema public grant all on sequences to authenticated, anon;
 `);
 
 await db.exec(migration);
+await db.exec(attachmentsMigration);
+await db.exec(teamMigration);
 await db.exec(seed);
 
 let pass = 0, fail = 0;
@@ -52,7 +65,7 @@ const counts = (await db.query(`select (select count(*) from tasks) t, (select c
 ok('seed: 12 tasks, 11 dependencies', Number(counts.t) === 12 && Number(counts.d) === 11, JSON.stringify(counts));
 
 // --- sign-up gate ---
-await db.exec(`insert into allowed_emails (email, role) values ('lead@example.com','lead'), ('a@example.com','member'), ('b@example.com','member')`);
+await db.exec(`insert into allowed_emails (email, role) values ('lead@example.com','lead'), ('a@example.com','member'), ('b@example.com','member'), ('admin@example.com','admin')`);
 await expectError('sign-up rejected when not on access list',
   () => db.query(`insert into auth.users (email) values ('stranger@gmail.com')`), 'access list');
 const mk = async (email, name) => (await db.query(
@@ -131,8 +144,11 @@ ok('member cannot unassign someone else', r1.rows.length === 0);
 // --- deletes ---
 const d1 = await as(a, `delete from tasks where id = $1 returning id`, [mid.id]);
 ok('member cannot delete tasks', d1.rows.length === 0);
+const d0 = await as(lead, `delete from tasks where id = $1 returning id`, [mid.id]);
+ok('even a lead cannot permanently delete a task that is not in the bin', d0.rows.length === 0);
+await as(lead, `update tasks set deleted_at = now() where id = $1`, [mid.id]);
 const d2 = await as(lead, `delete from tasks where id = $1 returning id`, [mid.id]);
-ok('lead can delete tasks; edges cascade', d2.rows.length === 1 &&
+ok('lead can permanently delete a binned task; edges cascade', d2.rows.length === 1 &&
   (await db.query(`select 1 from dependencies where $1 in (prerequisite_id, dependent_id)`, [mid.id])).rows.length === 0);
 
 // --- links ---
@@ -156,9 +172,155 @@ await expectError('cannot change own role', () => as(a, `update profiles set rol
 ok('cannot rename others', (await as(a, `update profiles set name = 'hacked' where id = $1 returning id`, [b])).rows.length === 0);
 ok('member cannot read access list', (await as(a, `select * from allowed_emails`)).rows.length === 0);
 
+
+// --- attachments: storage rules ---
+const bucket = (await db.query(`select public, file_size_limit, 'image/svg+xml' = any(allowed_mime_types) svg, 'text/html' = any(allowed_mime_types) html from storage.buckets where id = 'chat-uploads'`)).rows[0];
+ok('bucket is private, 20 MB, blocks svg and html', bucket && bucket.public === false && Number(bucket.file_size_limit) === 20971520 && !bucket.svg && !bucket.html, JSON.stringify(bucket));
+const upload = (user, path) => as(user, `insert into storage.objects (bucket_id, name) values ('chat-uploads', $1) returning name`, [path]);
+await upload(a, `team/${a}/1-photo.jpg`);
+ok('member can upload to own folder', (await db.query(`select 1 from storage.objects where name = $1`, [`team/${a}/1-photo.jpg`])).rows.length === 1);
+await expectError('member cannot upload into someone else\'s folder', () => upload(a, `team/${b}/2-sneaky.jpg`), 'row-level security');
+await expectError('outsider cannot upload', () => upload(outsiderId, `team/${outsiderId}/3.jpg`), 'row-level security');
+ok('member can see team files', (await as(b, `select name from storage.objects`)).rows.length === 1);
+ok('outsider cannot see files', (await as(outsiderId, `select name from storage.objects`)).rows.length === 0);
+ok('member cannot delete others\' files', (await as(b, `delete from storage.objects where name = $1 returning name`, [`team/${a}/1-photo.jpg`])).rows.length === 0);
+await upload(b, `task-1/${b}/4-plot.png`);
+ok('lead can delete anyone\'s file', (await as(lead, `delete from storage.objects where name = $1 returning name`, [`task-1/${b}/4-plot.png`])).rows.length === 1);
+
+// --- attachments: messages ---
+const att = (path) => JSON.stringify([{ path, name: 'photo.jpg', type: 'image/jpeg', size: 1000 }]);
+const withPic = (await as(a, `insert into messages (task_id, body, attachments) values (null, '', $1) returning *`, [att(`team/${a}/1-photo.jpg`)])).rows[0];
+ok('picture-only message allowed', withPic && withPic.attachments.length === 1);
+await expectError('empty message without attachments refused', () => as(a, `insert into messages (body) values ('  ')`), 'messages_has_content');
+await expectError('cannot attach someone else\'s file', () => as(a, `insert into messages (body, attachments) values ('x', $1)`, [att(`team/${b}/9-x.jpg`)]), 'files you uploaded');
+await expectError('attachment needs a name', () => as(a, `insert into messages (body, attachments) values ('x', $1)`, [JSON.stringify([{ path: `team/${a}/1.jpg` }])]), 'path and a name');
+const eleven = JSON.stringify(Array.from({ length: 11 }, (_, i) => ({ path: `team/${a}/${i}.jpg`, name: `${i}.jpg` })));
+await expectError('more than 10 attachments refused', () => as(a, `insert into messages (body, attachments) values ('x', $1)`, [eleven]), 'messages_attachments_list');
+await expectError('messages still capped at 4000 characters', () => as(a, `insert into messages (body) values ($1)`, ['x'.repeat(4001)]), 'messages_body_length');
+
+
+// ===================== dates, activity, cascade, undo, bin, team =====================
+const admin = await mk('admin@example.com', 'Ada Admin');
+const lastActivity = async (taskId) => (await db.query(`select * from activity where task_id = $1 order by id desc limit 1`, [taskId])).rows[0];
+
+// --- dates ---
+const pump = await id('Waterloo pump suitability?');
+await as(a, `update tasks set start_date = '2026-12-01', due_date = '2026-12-05' where id = $1`, [pump]);
+ok('dates can be set', (await db.query(`select due_date::text d from tasks where id = $1`, [pump])).rows[0].d === '2026-12-05');
+await expectError('start date after due date refused',
+  () => as(a, `update tasks set start_date = '2026-12-09' where id = $1`, [pump]), 'tasks_dates_order');
+ok('date change is logged', (await lastActivity(pump)).verb === 'dates_changed');
+
+// --- activity for creating, assigning, commenting, linking ---
+const t1 = (await as(a, `select * from create_task('Activity probe')`)).rows[0];
+ok('creating a task is logged with who did it', (await lastActivity(t1.id)).verb === 'created' && (await lastActivity(t1.id)).actor_id === a);
+await as(a, `insert into task_assignees (task_id, user_id) values ($1, $2)`, [t1.id, a]);
+ok('assigning is logged with the person', (await lastActivity(t1.id)).verb === 'assigned' && (await lastActivity(t1.id)).subject_id === a);
+await as(b, `insert into messages (task_id, body) values ($1, 'looks good')`, [t1.id]);
+ok('task comments are logged', (await lastActivity(t1.id)).verb === 'commented');
+await as(b, `insert into task_links (task_id, label, url) values ($1, 'Spec', 'https://example.com/spec')`, [t1.id]);
+ok('links are logged', (await lastActivity(t1.id)).verb === 'linked');
+ok('joining the team is logged', (await db.query(`select 1 from activity where verb = 'joined' and subject_id = $1`, [admin])).rows.length === 1);
+ok('members can read activity', (await as(b, `select * from activity`)).rows.length > 0);
+ok('outsiders cannot read activity', (await as(outsiderId, `select * from activity`)).rows.length === 0);
+await expectError('nobody can write activity directly',
+  () => as(a, `insert into activity (verb) values ('fake')`), 'permission denied');
+await expectError('log_activity cannot be called directly',
+  () => as(a, `select log_activity('fake', null, null)`), 'permission denied');
+
+// --- cascade reopen ---
+const ca = (await as(a, `select * from create_task('Cascade A')`)).rows[0];
+const cb = (await as(a, `select * from create_task('Cascade B', 'task', 0, 0, null, $1)`, [ca.id])).rows[0];
+const cc = (await as(a, `select * from create_task('Cascade C', 'task', 0, 0, null, $1)`, [cb.id])).rows[0];
+await as(lead, `insert into task_assignees (task_id, user_id) values ($1, $2)`, [cb.id, lead]);
+for (const t of [ca, cb]) await as(lead, `update tasks set completed_at = now() where id = $1`, [t.id]);
+await as(b, `update tasks set completed_at = now() where id = $1`, [cc.id]);
+await as(a, `update tasks set completed_at = null where id = $1`, [ca.id]);
+const states = (await db.query(`select title, completed_at from tasks where id = any($1) order by id`, [[ca.id, cb.id, cc.id]])).rows;
+ok('reopening a task reopens completed tasks above it, all the way up', states.every(r => r.completed_at === null), JSON.stringify(states));
+ok('cascade works even through tasks assigned to someone else', states[1].completed_at === null);
+const cbAct = await lastActivity(cb.id);
+ok('cascaded reopen is logged with the cause', cbAct.verb === 'reopened' && Number(cbAct.detail.because_of) === ca.id && cbAct.actor_id === a, JSON.stringify(cbAct.detail));
+const unrelated = await id('Test plumbing mounted');
+await as(a, `update tasks set completed_at = now() where id = $1`, [unrelated]);
+await as(a, `update tasks set completed_at = null where id = $1`, [ca.id]).catch(() => {});
+ok('cascade does not touch unrelated tasks', (await db.query(`select completed_at from tasks where id = $1`, [unrelated])).rows[0].completed_at !== null);
+
+// --- undo complete / reopen ---
+await expectError('someone else cannot undo your change',
+  () => as(b, `select revert_completion($1)`, [[ca.id, cb.id, cc.id]]), "can't be undone");
+await as(a, `select revert_completion($1)`, [[ca.id, cb.id, cc.id]]);
+const restored = (await db.query(`select id, completed_by from tasks where id = any($1) order by id`, [[ca.id, cb.id, cc.id]])).rows;
+ok('undo puts the whole cascade back, including who originally completed each task',
+  restored[0].completed_by === lead && restored[1].completed_by === lead && restored[2].completed_by === b, JSON.stringify(restored));
+await as(a, `update tasks set completed_at = now() where id = $1`, [t1.id]);
+await as(a, `select revert_completion($1)`, [[t1.id]]);
+ok('undo of completing a task reopens it', (await db.query(`select completed_at from tasks where id = $1`, [t1.id])).rows[0].completed_at === null);
+await as(lead, `update tasks set completed_at = now() where id = $1`, [ca.id]).catch(() => {});
+
+// --- recycle bin ---
+await as(a, `update tasks set deleted_at = now() where id = $1`, [t1.id]);
+const binned = (await db.query(`select deleted_at, deleted_by from tasks where id = $1`, [t1.id])).rows[0];
+ok('creator can move their own task to the bin', binned.deleted_at !== null && binned.deleted_by === a);
+ok('binning is logged', (await lastActivity(t1.id)).verb === 'binned');
+await expectError('member cannot bin a task someone else created',
+  () => as(b, `update tasks set deleted_at = now() where id = $1`, [ca.id]), 'Only the person who created');
+await as(a, `update tasks set deleted_at = null where id = $1`, [t1.id]);
+ok('creator can restore it', (await db.query(`select deleted_at from tasks where id = $1`, [t1.id])).rows[0].deleted_at === null);
+ok('restoring is logged', (await lastActivity(t1.id)).verb === 'restored');
+await as(lead, `update tasks set deleted_at = now() where id = $1`, [t1.id]);
+ok('member cannot permanently delete from the bin', (await as(a, `delete from tasks where id = $1 returning id`, [t1.id])).rows.length === 0);
+await as(lead, `delete from tasks where id = $1`, [t1.id]);
+const del = (await db.query(`select task_id, task_title from activity where verb = 'deleted' order by id desc limit 1`)).rows[0];
+ok('permanent delete is logged and history keeps the title', del.task_title === 'Activity probe' && del.task_id === null);
+
+// --- team management ---
+await as(admin, `select invite_member('New.Lead@Example.com', 'lead')`);
+ok('admin can invite a lead (email lowercased)', (await db.query(`select role from allowed_emails where email = 'new.lead@example.com'`)).rows[0]?.role === 'lead');
+await as(lead, `select invite_member('member1@example.com')`);
+ok('lead can invite a member', (await db.query(`select 1 from allowed_emails where email = 'member1@example.com'`)).rows.length === 1);
+await expectError('lead cannot invite a lead', () => as(lead, `select invite_member('x@example.com', 'lead')`), 'Only admins');
+await expectError('member cannot invite', () => as(a, `select invite_member('y@example.com')`), 'Only admins');
+await expectError('bad email refused', () => as(admin, `select invite_member('not-an-email')`), "doesn't look like");
+await expectError('existing member refused', () => as(admin, `select invite_member('a@example.com')`), 'already on the team');
+ok('leads can see pending invites', (await as(lead, `select * from allowed_emails`)).rows.length > 0);
+ok('members cannot see invites', (await as(a, `select * from allowed_emails`)).rows.length === 0);
+await expectError('lead cannot cancel a lead invite', () => as(lead, `select revoke_invite('new.lead@example.com')`), 'Only admins');
+await as(lead, `select revoke_invite('member1@example.com')`);
+ok('lead can cancel a member invite', (await db.query(`select 1 from allowed_emails where email = 'member1@example.com'`)).rows.length === 0);
+await expectError('cannot cancel the invite of someone who joined', () => as(admin, `select revoke_invite('a@example.com')`), 'already joined');
+
+await as(admin, `select set_member_role($1, 'lead')`, [b]);
+ok('admin can change a role (profile and access list)',
+  (await db.query(`select role from profiles where id = $1`, [b])).rows[0].role === 'lead' &&
+  (await db.query(`select role from allowed_emails where email = 'b@example.com'`)).rows[0].role === 'lead');
+ok('role change is logged', (await db.query(`select detail from activity where verb = 'role_changed' and subject_id = $1`, [b])).rows[0]?.detail.to === 'lead');
+await expectError('lead cannot change roles', () => as(lead, `select set_member_role($1, 'admin')`, [a]), 'Only admins');
+await expectError('the only admin cannot demote themselves', () => as(admin, `select set_member_role($1, 'member')`, [admin]), 'only admin');
+await expectError('admin cannot remove themselves', () => as(admin, `select remove_member($1)`, [admin]), "can't remove yourself");
+await expectError('lead cannot remove people', () => as(lead, `select remove_member($1)`, [a]), 'Only admins');
+
+const gone = await mk('gone@example.com', 'Gone Soon').catch(async () => {
+  await db.exec(`insert into allowed_emails (email) values ('gone@example.com')`);
+  return mk('gone@example.com', 'Gone Soon');
+});
+await as(admin, `select remove_member($1)`, [gone]);
+ok('admin can remove a member: profile and invite gone',
+  (await db.query(`select 1 from profiles where id = $1`, [gone])).rows.length === 0 &&
+  (await db.query(`select 1 from allowed_emails where email = 'gone@example.com'`)).rows.length === 0);
+ok('removed member loses all access', (await as(gone, `select * from tasks`)).rows.length === 0);
+
+// --- last seen and status ---
+await as(a, `select touch_last_seen()`);
+ok('last seen is recorded', (await db.query(`select last_seen_at from profiles where id = $1`, [a])).rows[0].last_seen_at !== null);
+await as(a, `update profiles set status_text = 'At the test site' where id = $1`, [a]);
+ok('you can set your status line', (await db.query(`select status_text from profiles where id = $1`, [a])).rows[0].status_text === 'At the test site');
+ok('you cannot set someone else\'s status', (await as(a, `update profiles set status_text = 'hacked' where id = $1 returning id`, [b])).rows.length === 0);
+await expectError('you cannot set your own last-seen time directly', () => as(a, `update profiles set last_seen_at = now() where id = $1`, [a]), 'permission denied');
+
 // --- realtime publication ---
 const pub = await db.query(`select tablename from pg_publication_tables where pubname = 'supabase_realtime' order by 1`);
-ok('realtime publishes 6 tables', pub.rows.length === 6, JSON.stringify(pub.rows));
+ok('realtime publishes 7 tables', pub.rows.length === 7, JSON.stringify(pub.rows));
 
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

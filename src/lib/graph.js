@@ -124,3 +124,93 @@ export function initials(name = '') {
     .map((w) => w[0].toUpperCase())
     .join('');
 }
+
+/**
+ * Completed tasks that would be reopened along with `id`: the database reopens
+ * completed dependents, then their completed dependents, and so on.
+ */
+export function completedDownstream(id, dependencies, tasksById) {
+  const out = [];
+  const seen = new Set([id]);
+  const queue = [id];
+  while (queue.length) {
+    const v = queue.shift();
+    for (const d of dependencies) {
+      if (d.prerequisite_id !== v || seen.has(d.dependent_id)) continue;
+      const t = tasksById.get(d.dependent_id);
+      if (!t?.completed_at) continue;
+      seen.add(d.dependent_id);
+      out.push(d.dependent_id);
+      queue.push(d.dependent_id);
+    }
+  }
+  return out;
+}
+
+/**
+ * A tidy layered layout: final milestones on top, each prerequisite below what
+ * it unlocks, rows ordered to reduce crossing lines. Tasks with no connections
+ * go in a row at the bottom. Returns [{ id, x, y }] for every task.
+ */
+export function tidyLayout(tasks, dependencies) {
+  if (!tasks.length) return [];
+  const ids = new Set(tasks.map((t) => t.id));
+  const deps = dependencies.filter((d) => ids.has(d.prerequisite_id) && ids.has(d.dependent_id));
+  const dependentsOf = new Map(tasks.map((t) => [t.id, []]));
+  const prereqsOf = new Map(tasks.map((t) => [t.id, []]));
+  for (const d of deps) {
+    dependentsOf.get(d.prerequisite_id).push(d.dependent_id);
+    prereqsOf.get(d.dependent_id).push(d.prerequisite_id);
+  }
+  const connected = (id) => dependentsOf.get(id).length + prereqsOf.get(id).length > 0;
+
+  // Row = longest path up to a task with no dependents (row 0 is the top).
+  const row = new Map();
+  const rowOf = (id, stack = new Set()) => {
+    if (row.has(id)) return row.get(id);
+    if (stack.has(id)) return 0; // shouldn't happen: cycles are refused
+    stack.add(id);
+    const ups = dependentsOf.get(id);
+    const r = ups.length ? 1 + Math.max(...ups.map((u) => rowOf(u, stack))) : 0;
+    stack.delete(id);
+    row.set(id, r);
+    return r;
+  };
+  const linked = tasks.filter((t) => connected(t.id));
+  const loose = tasks.filter((t) => !connected(t.id));
+  linked.forEach((t) => rowOf(t.id));
+
+  const rows = [];
+  for (const t of linked) (rows[row.get(t.id)] ??= []).push(t.id);
+  for (let i = 0; i < rows.length; i++) rows[i] ??= [];
+
+  // Order rows by the average position of their neighbours, a few passes each way.
+  const order = new Map();
+  rows.forEach((r) => r.sort((a, b) => a - b).forEach((id, i) => order.set(id, i)));
+  const bary = (id, neighbours) => {
+    const ns = neighbours.get(id).filter((n) => order.has(n));
+    return ns.length ? ns.reduce((s, n) => s + order.get(n), 0) / ns.length : order.get(id);
+  };
+  for (let pass = 0; pass < 4; pass++) {
+    const down = pass % 2 === 0;
+    const sequence = down ? rows.slice(1) : rows.slice(0, -1).reverse();
+    for (const r of sequence) {
+      const ref = down ? dependentsOf : prereqsOf;
+      r.sort((a, b) => bary(a, ref) - bary(b, ref) || a - b);
+      r.forEach((id, i) => order.set(id, i));
+    }
+  }
+
+  const colW = NODE_W + 50;
+  const out = [];
+  const place = (ids, y) => {
+    const width = (ids.length - 1) * colW;
+    ids.forEach((id, i) => out.push({ id, x: Math.round(i * colW - width / 2), y }));
+  };
+  rows.forEach((r, i) => place(r, i * ROW_GAP));
+  if (loose.length) place(loose.map((t) => t.id).sort((a, b) => a - b), rows.length * ROW_GAP + (rows.length ? 40 : 0));
+
+  // Shift so everything starts near the top-left.
+  const minX = Math.min(...out.map((p) => p.x));
+  return out.map((p) => ({ ...p, x: p.x - minX + 40, y: p.y + 40 }));
+}

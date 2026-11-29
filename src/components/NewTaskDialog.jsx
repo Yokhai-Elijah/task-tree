@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { TYPE_LABEL, layoutForNewTask } from '../lib/graph.js';
-import { createTask, insertTaskBetween, moveTasks } from '../lib/actions.js';
+import { addDependency, binTask, createTask, insertTaskBetween, moveTasks } from '../lib/actions.js';
 
 export default function NewTaskDialog({ context, data, onClose, onCreated, run }) {
   const dialog = useRef(null);
@@ -34,25 +34,45 @@ export default function NewTaskDialog({ context, data, onClose, onCreated, run }
     setBusy(true);
     const { position, moves } = layoutForNewTask(context, data.tasks, data.dependencies);
 
-    const task = await run(async () => {
-      if (context.mode === 'insert') {
-        if (moves.length) await moveTasks(moves);
-        return insertTaskBetween({
-          prerequisiteId: context.prerequisiteId,
-          dependentId: context.dependentId,
+    const before = moves
+      .map((m) => data.tasks.find((t) => t.id === m.id))
+      .filter(Boolean)
+      .map((t) => ({ id: t.id, x: t.x, y: t.y }));
+
+    const task = await run(
+      async () => {
+        if (context.mode === 'insert') {
+          if (moves.length) await moveTasks(moves);
+          return insertTaskBetween({
+            prerequisiteId: context.prerequisiteId,
+            dependentId: context.dependentId,
+            title: clean,
+            type,
+            position,
+          });
+        }
+        return createTask({
           title: clean,
           type,
           position,
+          prerequisiteOf: context.mode === 'prerequisite' ? context.targetId : null,
+          dependentOf: context.mode === 'dependent' ? context.targetId : null,
         });
-      }
-      return createTask({
-        title: clean,
-        type,
-        position,
-        prerequisiteOf: context.mode === 'prerequisite' ? context.targetId : null,
-        dependentOf: context.mode === 'dependent' ? context.targetId : null,
-      });
-    }, 'Task created.');
+      },
+      'Task created.',
+      {
+        undoLabel: `create "${clean}"`,
+        // Undo = put the new task in the bin and, for an insert, reconnect the
+        // original line and move things back.
+        undo: async (created) => {
+          await binTask(created.id);
+          if (context.mode === 'insert') {
+            await addDependency(context.prerequisiteId, context.dependentId);
+            if (before.length) await moveTasks(before);
+          }
+        },
+      },
+    );
 
     setBusy(false);
     if (task) onCreated(task);

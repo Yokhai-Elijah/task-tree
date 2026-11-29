@@ -3,10 +3,13 @@ import { supabase } from '../lib/supabase.js';
 
 // Everything except messages is small enough to keep fully in memory.
 // Messages are loaded per thread by <Discussion>.
-const TABLES = ['tasks', 'dependencies', 'task_assignees', 'task_links', 'profiles'];
+const TABLES = ['tasks', 'dependencies', 'task_assignees', 'task_links', 'profiles', 'activity'];
+const ACTIVITY_LIMIT = 300;
 
 async function fetchTable(table) {
-  const { data, error } = await supabase.from(table).select('*');
+  const query = supabase.from(table).select('*');
+  const { data, error } =
+    table === 'activity' ? await query.order('id', { ascending: false }).limit(ACTIVITY_LIMIT) : await query;
   if (error) throw error;
   return data;
 }
