@@ -8,7 +8,7 @@ export const MAX_BYTES = 20 * 1024 * 1024; // must match the bucket's limit
 
 const RESIZE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
 const MAX_DIMENSION = 2400; // px on the long side; plenty for phone photos of hardware
-const LINK_LIFETIME = 6 * 60 * 60; // signed links last 6 hours
+const LINK_LIFETIME = 60 * 60; // signed links stop working after 1 hour
 
 export const isImage = (type = '') => type.startsWith('image/') && !/hei[cf]/.test(type);
 export const isVideo = (type = '') => type.startsWith('video/');

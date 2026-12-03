@@ -62,7 +62,7 @@ export default function Discussion({ taskId, profilesById, me, presence }) {
     // Realtime can't filter on "task_id is null", so filter here.
     const belongs = (m) => (m.task_id ?? null) === (taskId ?? null);
     const channel = supabase
-      .channel(`messages-${taskId ?? 'team'}-${Math.random().toString(36).slice(2)}`)
+      .channel(`messages-${taskId ?? 'team'}-${Math.random().toString(36).slice(2)}`, { config: { private: true } })
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages' }, ({ new: m }) => {
         if (!belongs(m)) return;
         setMessages((prev) => (prev && !prev.some((p) => p.id === m.id) ? [...prev, m] : prev));

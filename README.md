@@ -22,6 +22,7 @@ every rule is enforced in the database.
    - `supabase/migrations/20261120000000_chat_attachments.sql` (pictures and files in chat)
    - `supabase/migrations/20261128000000_dates_activity_bin_team.sql` (dates, history,
      recycle bin, undo, team management, last seen)
+   - `supabase/migrations/20261129000000_security_hardening.sql` (security fixes)
    - `supabase/seed.sql` (optional: the hydrotest tasks from the prototype)
 3. Still in the SQL editor, put yourself on the access list as an admin.
    **Do this before signing in**, or sign-in will be refused:
@@ -106,6 +107,63 @@ Other guarantees:
 
 ---
 
+## Security
+
+**The short version:** the website's code is public by nature. Anyone can open
+the browser's developer tools and change what runs on their screen. That's fine,
+because none of the rules live in the website. Every permission is checked by
+the database on every request, so a modified website can only do what that
+person's role already allows.
+
+What protects what:
+- **Who gets in:** only emails on the invite list, and only after the email is
+  confirmed (Google confirms it at sign-in). An account that isn't confirmed
+  has no profile and can't see anything.
+- **Roles:** stored in the database and changeable only through admin-only
+  functions. Nobody can edit their own role, and the last admin can't demote
+  themselves.
+- **Records:** who created, completed or binned a task, who wrote a message and
+  who uploaded a file are all stamped by the database and can't be faked.
+  History can't be edited or deleted, even by admins.
+- **Files:** in a private bucket. Viewing one needs a link that expires after
+  an hour. Web pages and SVGs can't be uploaded.
+- **Live updates and "who's online":** private channels, members only.
+- **The site itself:** security headers in `vercel.json` stop it being embedded
+  in other sites and stop it loading scripts from anywhere else.
+- **Tests:** `npm run test:db` runs 132 checks, including attempts to promote
+  yourself, forge records, read data as an outsider and abuse every admin
+  function.
+
+### Run the self-check
+
+Paste `supabase/security_check.sql` into the Supabase SQL editor and run it.
+A healthy project returns **one row**: `OK. Admins: …`. Any row starting with
+`PROBLEM` names what to fix. Run it again after any database change.
+
+### Settings to check once
+
+| Where | Setting | Should be |
+|---|---|---|
+| Supabase → Authentication → Sign In / Providers → Email | Confirm email | **On** |
+| Supabase → Realtime → Settings | Allow public access | **Off** |
+| Supabase → Storage → chat-uploads | Public bucket | **Off** |
+| GitHub → your repo → Settings | Visibility | **Private** |
+| Google, GitHub, Supabase and Vercel accounts | Two-factor sign-in | **On** for everyone with access |
+
+### The real risks are accounts, not code
+
+- Anyone who can sign in to the **Supabase dashboard** can read and change
+  everything. Keep that to one or two people, with two-factor on.
+- Anyone who can **push to the GitHub repo** or edit the **Vercel project** can
+  change the site everyone loads. They still can't bypass the database rules,
+  but they could change what people see. Keep collaborators to people you trust.
+- The **secret key** (`sb_secret_…`) and Google **client secret** must never go
+  in the code, a chat or a screenshot. Only the publishable key belongs in
+  `.env.local` and Vercel. If one leaks, rotate it in its dashboard.
+- **Admin Google accounts** are the keys to the team. Turn on two-factor.
+
+---
+
 ## How to use it
 
 **Tree**
@@ -150,7 +208,8 @@ Other guarantees:
 supabase/
   migrations/             Tables, row-level security, triggers, functions, realtime
   seed.sql                Hydrotest starter tasks
-  tests/schema.test.mjs   103 tests of every rule (npm run test:db)
+  security_check.sql      Self-check to run in the Supabase SQL editor
+  tests/schema.test.mjs   132 tests of every rule (npm run test:db)
 src/
   App.jsx                 Sign-in gate, views, undo, shared state
   styles.css              All styling; the three themes are at the top
@@ -193,7 +252,8 @@ run), add a test to `supabase/tests/schema.test.mjs`, run `npm run test:db`,
 then run the migration in the SQL editor.
 
 Any new table must have row-level security turned on with policies, or it will
-either be wide open or invisible. Copy the pattern from the existing tables.
+either be wide open or invisible. Copy the pattern from the existing tables,
+then run `supabase/security_check.sql` to confirm nothing is exposed.
 
 ## Ideas for next
 

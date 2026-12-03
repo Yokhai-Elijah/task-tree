@@ -9,6 +9,8 @@ const root = fileURLToPath(new URL('../..', import.meta.url));
 const migration = readFileSync(`${root}/supabase/migrations/20261118000000_init.sql`, 'utf8');
 const attachmentsMigration = readFileSync(`${root}/supabase/migrations/20261120000000_chat_attachments.sql`, 'utf8');
 const teamMigration = readFileSync(`${root}/supabase/migrations/20261128000000_dates_activity_bin_team.sql`, 'utf8');
+const hardening = readFileSync(`${root}/supabase/migrations/20261129000000_security_hardening.sql`, 'utf8');
+const securityCheck = readFileSync(`${root}/supabase/security_check.sql`, 'utf8');
 const seed = readFileSync(`${root}/supabase/seed.sql`, 'utf8');
 
 const db = new PGlite();
@@ -18,7 +20,7 @@ await db.exec(`
   create role anon nologin;
   create role authenticated nologin;
   create schema auth;
-  create table auth.users (id uuid primary key default gen_random_uuid(), email text, raw_user_meta_data jsonb default '{}');
+  create table auth.users (id uuid primary key default gen_random_uuid(), email text, raw_user_meta_data jsonb default '{}', email_confirmed_at timestamptz default now());
   create function auth.uid() returns uuid language sql stable as
     $$ select nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
   grant usage on schema auth to authenticated, anon;
@@ -33,6 +35,12 @@ await db.exec(`
   grant usage on schema storage to authenticated, anon;
   grant all on storage.objects to authenticated;
   grant select on storage.buckets to authenticated;
+  create schema realtime;
+  create table realtime.messages (id bigint generated always as identity primary key, topic text, extension text, payload jsonb);
+  alter table realtime.messages enable row level security;
+  create function realtime.topic() returns text language sql stable as $$ select current_setting('realtime.topic', true) $$;
+  grant usage on schema realtime to authenticated, anon;
+  grant select, insert on realtime.messages to authenticated, anon;
   grant usage on schema public to authenticated, anon;
   alter default privileges in schema public grant all on tables to authenticated, anon;
   alter default privileges in schema public grant all on sequences to authenticated, anon;
@@ -41,6 +49,7 @@ await db.exec(`
 await db.exec(migration);
 await db.exec(attachmentsMigration);
 await db.exec(teamMigration);
+await db.exec(hardening);
 await db.exec(seed);
 
 let pass = 0, fail = 0;
@@ -317,6 +326,90 @@ await as(a, `update profiles set status_text = 'At the test site' where id = $1`
 ok('you can set your status line', (await db.query(`select status_text from profiles where id = $1`, [a])).rows[0].status_text === 'At the test site');
 ok('you cannot set someone else\'s status', (await as(a, `update profiles set status_text = 'hacked' where id = $1 returning id`, [b])).rows.length === 0);
 await expectError('you cannot set your own last-seen time directly', () => as(a, `update profiles set last_seen_at = now() where id = $1`, [a]), 'permission denied');
+
+
+// ===================== SECURITY: trying to break in =====================
+// --- sign-up: only confirmed emails get in ---
+await db.exec(`insert into allowed_emails (email, role) values ('invited.admin@example.com', 'admin')`);
+const squatter = (await db.query(
+  `insert into auth.users (email, email_confirmed_at) values ('invited.admin@example.com', null) returning id`)).rows[0].id;
+ok('unconfirmed sign-up with an invited email gets NO profile or role',
+  (await db.query(`select 1 from profiles where id = $1`, [squatter])).rows.length === 0);
+ok('unconfirmed account can read nothing', (await as(squatter, `select * from tasks`)).rows.length === 0);
+await expectError('unconfirmed account cannot create its own profile',
+  () => as(squatter, `insert into profiles (id, email, name, role) values ($1, 'invited.admin@example.com', 'x', 'admin')`, [squatter]),
+  'row-level security');
+await db.query(`update auth.users set email_confirmed_at = now() where id = $1`, [squatter]);
+ok('profile appears only once the email is confirmed (with the invited role)',
+  (await db.query(`select role from profiles where id = $1`, [squatter])).rows[0]?.role === 'admin');
+await db.exec(`insert into allowed_emails (email) values ('cancelled@example.com')`);
+const late = (await db.query(`insert into auth.users (email, email_confirmed_at) values ('cancelled@example.com', null) returning id`)).rows[0].id;
+await db.exec(`delete from allowed_emails where email = 'cancelled@example.com'`);
+await db.query(`update auth.users set email_confirmed_at = now() where id = $1`, [late]);
+ok('invite cancelled before confirming: no profile', (await db.query(`select 1 from profiles where id = $1`, [late])).rows.length === 0);
+await expectError('metadata cannot smuggle in a role',
+  () => db.query(`insert into auth.users (email, raw_user_meta_data) values ('evil@example.com', '{"role":"admin"}')`), 'access list');
+
+// --- promoting yourself ---
+await expectError('member cannot add an admin invite directly',
+  () => as(a, `insert into allowed_emails (email, role) values ('mine2@example.com', 'admin')`), 'row-level security');
+await expectError('lead cannot add invites directly (must use the checked function)',
+  () => as(lead, `insert into allowed_emails (email, role) values ('mine3@example.com', 'admin')`), 'row-level security');
+ok('lead cannot edit an invite\'s role directly',
+  (await as(lead, `update allowed_emails set role = 'admin' where email = 'new.lead@example.com' returning email`)).rows.length === 0);
+await expectError('member cannot change anyone\'s role column', () => as(a, `update profiles set role = 'admin' where id = $1`, [b]), 'permission denied');
+await expectError('member cannot change their email on the profile', () => as(a, `update profiles set email = 'x@example.com' where id = $1`, [a]), 'permission denied');
+ok('member cannot delete profiles', (await as(a, `delete from profiles where id = $1 returning id`, [b])).rows.length === 0);
+for (const [fn, args] of [['set_member_role', `'${a}', 'admin'`], ['remove_member', `'${b}'`], ['invite_member', `'z@example.com', 'admin'`]]) {
+  await expectError(`member cannot call ${fn}`, () => as(a, `select ${fn}(${args})`), 'Only admins');
+}
+await expectError('member cannot call the internal profile-maker',
+  () => as(a, `select create_profile_for_auth_user($1, 'x@example.com', '{}')`, [a]), 'permission denied');
+
+// --- forging records ---
+const forge = (await as(a, `select * from create_task('Forge test')`)).rows[0];
+await as(a, `update tasks set created_by = $2, deleted_by = $2, completed_by = $2 where id = $1`, [forge.id, lead]);
+const forged = (await db.query(`select created_by, deleted_by, completed_by from tasks where id = $1`, [forge.id])).rows[0];
+ok('creator, binned-by and completed-by cannot be forged', forged.created_by === a && forged.deleted_by === null && forged.completed_by === null, JSON.stringify(forged));
+ok('history cannot be deleted', (await as(lead, `delete from activity returning id`).catch(() => ({ rows: [] }))).rows.length === 0);
+await expectError('history cannot be edited', () => as(lead, `update activity set verb = 'x'`), 'permission denied');
+
+// --- live channels (realtime) ---
+await db.exec(`insert into realtime.messages (topic, extension) values ('presence-team', 'presence')`);
+ok('members can join live channels', (await as(a, `select * from realtime.messages`)).rows.length === 1);
+ok('outsiders cannot join live channels', (await as(outsiderId, `select * from realtime.messages`)).rows.length === 0);
+ok('signed-out visitors cannot join live channels', (await db.transaction(async (tx) => {
+  await tx.query('set local role anon'); return tx.query('select * from realtime.messages');
+})).rows.length === 0);
+await as(a, `insert into realtime.messages (topic, extension) values ('presence-team', 'presence')`);
+ok('members can share online status', true);
+await expectError('outsiders cannot fake being online',
+  () => as(outsiderId, `insert into realtime.messages (topic, extension) values ('presence-team', 'presence')`), 'row-level security');
+await expectError('members cannot use broadcast messages (not part of the app)',
+  () => as(a, `insert into realtime.messages (topic, extension) values ('presence-team', 'broadcast')`), 'row-level security');
+
+// --- catalog-wide checks (same query you can run in Supabase) ---
+const findings = (await db.query(securityCheck)).rows.map((r) => r.finding);
+ok('security self-check: no problems, only the admin list', findings.length === 1 && findings[0].startsWith('OK. Admins:'), JSON.stringify(findings));
+// Prove the self-check isn't just always "OK": break things on purpose, then undo.
+const broken = await db.transaction(async (tx) => {
+  await tx.query(`alter table public.tasks disable row level security`);
+  await tx.query(`grant select on public.messages to anon`);
+  await tx.query(`grant execute on function public.invite_member(text, text) to anon`);
+  await tx.query(`grant update (role) on public.profiles to authenticated`);
+  await tx.query(`update storage.buckets set public = true where id = 'chat-uploads'`);
+  const r = (await tx.query(securityCheck)).rows.map((x) => x.finding);
+  await tx.rollback();
+  return r;
+});
+ok('self-check catches each kind of mistake', ['without row-level security: tasks', 'access table: messages', 'signed-out visitors: invite_member',
+  'change roles directly', 'bucket is public'].every((needle) => broken.some((f) => f.includes(needle))), JSON.stringify(broken));
+ok('…and the deliberate breakage was rolled back', (await db.query(securityCheck)).rows.length === 1);
+const rpcs = ['invite_member(text,text)', 'revoke_invite(text)', 'set_member_role(uuid,text)', 'remove_member(uuid)',
+  'revert_completion(bigint[])', 'touch_last_seen()', 'log_activity(text,bigint,text,uuid,jsonb)', 'create_profile_for_auth_user(uuid,text,jsonb)'];
+const openToAnon = [];
+for (const f of rpcs) if ((await db.query(`select has_function_privilege('anon', 'public.${f}', 'execute') x`)).rows[0].x) openToAnon.push(f);
+ok('no privileged function is callable by signed-out visitors', openToAnon.length === 0, openToAnon.join(', '));
 
 // --- realtime publication ---
 const pub = await db.query(`select tablename from pg_publication_tables where pubname = 'supabase_realtime' order by 1`);

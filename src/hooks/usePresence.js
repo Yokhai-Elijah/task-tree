@@ -14,7 +14,7 @@ export function usePresence(meId) {
 
   useEffect(() => {
     if (!meId) return undefined;
-    const channel = supabase.channel('presence-team', { config: { presence: { key: meId } } });
+    const channel = supabase.channel('presence-team', { config: { private: true, presence: { key: meId } } });
     const status = () => (document.hidden ? 'away' : 'online');
 
     channel.on('presence', { event: 'sync' }, () => {

@@ -53,7 +53,7 @@ export function useTeamData(enabled) {
       }, 120);
     };
 
-    const channel = supabase.channel('team-data');
+    const channel = supabase.channel('team-data', { config: { private: true } });
     for (const table of TABLES) {
       channel.on('postgres_changes', { event: '*', schema: 'public', table }, () => queue(table));
     }
