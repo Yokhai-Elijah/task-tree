@@ -23,11 +23,12 @@ every rule is enforced in the database.
    - `supabase/migrations/20261128000000_dates_activity_bin_team.sql` (dates, history,
      recycle bin, undo, team management, last seen)
    - `supabase/migrations/20261129000000_security_hardening.sql` (security fixes)
+   - `supabase/migrations/20261202000000_owner_and_key_tasks.sql` (owner role, key tasks)
    - `supabase/seed.sql` (optional: the hydrotest tasks from the prototype)
 3. Still in the SQL editor, put yourself on the access list as an admin.
    **Do this before signing in**, or sign-in will be refused:
    ```sql
-   insert into allowed_emails (email, role) values ('you@example.com', 'admin');
+   insert into allowed_emails (email, role) values ('you@example.com', 'owner');
    ```
    Emails must be lowercase.
 
@@ -76,18 +77,24 @@ The very first admin still has to be added in the SQL editor (setup step 1.3).
 
 All enforced in the database, so they hold even if someone bypasses the site.
 
-| Action | Member | Lead | Admin |
-|---|---|---|---|
-| See tasks, links, discussions, activity | ✓ | ✓ | ✓ |
-| Create, edit, date, move and connect tasks | ✓ | ✓ | ✓ |
-| Assign / unassign **themselves** | ✓ | ✓ | ✓ |
-| Assign / unassign **anyone** | | ✓ | ✓ |
-| Mark complete / reopen | If assigned, or nobody is | ✓ | ✓ |
-| Move a task to the bin / restore it | Tasks they created | ✓ | ✓ |
-| Delete a task for good (from the bin) | | ✓ | ✓ |
-| Remove a link, message or uploaded file | Their own | Any | Any |
-| Invite people | | Members | Anyone |
-| Change roles, remove people | | | ✓ |
+| Action | Member | Lead | Admin | Owner |
+|---|---|---|---|---|
+| See tasks, links, discussions, activity | ✓ | ✓ | ✓ | ✓ |
+| Create, edit, date, move and connect tasks | ✓ | ✓ | ✓ | ✓ |
+| Assign / unassign **themselves** | ✓ | ✓ | ✓ | ✓ |
+| Assign / unassign **anyone** | | ✓ | ✓ | ✓ |
+| Mark complete / reopen | If assigned, or nobody is | ✓ | ✓ | ✓ |
+| Move a task to the bin / restore it | Tasks they created | ✓ | ✓ | ✓ |
+| Delete a task for good (from the bin) | | ✓ | ✓ | ✓ |
+| Remove a link, message or uploaded file | Their own | Any | Any | Any |
+| Invite people | | Members | Members, leads, admins | Members, leads, admins |
+| Flag key tasks | | | ✓ | ✓ |
+| Change roles, remove people | | | ✓ (not the owner) | ✓ |
+| Hand over ownership | | | | ✓ |
+
+There is always exactly one **owner**. Nobody, not even an admin, can remove
+the owner or change their role. The owner can hand ownership to someone else
+(Team page → **Make owner**), which turns the old owner into an admin.
 
 Other guarantees:
 - Only emails on `allowed_emails` can create an account. Anyone else can't
@@ -125,19 +132,21 @@ What protects what:
 - **Records:** who created, completed or binned a task, who wrote a message and
   who uploaded a file are all stamped by the database and can't be faked.
   History can't be edited or deleted, even by admins.
-- **Files:** in a private bucket. Viewing one needs a link that expires after
-  an hour. Web pages and SVGs can't be uploaded.
+- **Files:** in a private bucket. The files themselves stay until their message
+  is deleted; only the private *links* to them expire, after an hour (the app
+  renews them automatically while you're looking). Web pages and SVGs can't be
+  uploaded.
 - **Live updates and "who's online":** private channels, members only.
 - **The site itself:** security headers in `vercel.json` stop it being embedded
   in other sites and stop it loading scripts from anywhere else.
-- **Tests:** `npm run test:db` runs 132 checks, including attempts to promote
+- **Tests:** `npm run test:db` runs 154 checks, including attempts to promote
   yourself, forge records, read data as an outsider and abuse every admin
   function.
 
 ### Run the self-check
 
 Paste `supabase/security_check.sql` into the Supabase SQL editor and run it.
-A healthy project returns **one row**: `OK. Admins: …`. Any row starting with
+A healthy project returns **one row**: `OK. Owner: … · Admins: …`. Any row starting with
 `PROBLEM` names what to fix. Run it again after any database change.
 
 ### Settings to check once
@@ -174,8 +183,14 @@ A healthy project returns **one row**: `OK. Admins: …`. Any row starting with
   must be done before the second". The arrow points to the task it unlocks.
 - **Click a line** (or select a task) to show **+** (insert a task in the middle)
   and **×** (remove the dependency).
-- **Tidy up** arranges the whole tree neatly and centres it. **Bin** opens the
-  recycle bin. The ⛶ button bottom-left re-centres the view.
+- **Tidy up** arranges the whole tree: separate groups side by side, each task
+  under what it unlocks, as few crossing lines as possible, and room left for
+  lines that skip a row. It can be undone.
+- **Hide done** removes completed tasks (and their lines) from the tree and the
+  timeline. It remembers your choice.
+- **Key** filter highlights tasks an admin has flagged as key. Admins flag a task
+  from its panel (**Flag as key task**); everyone sees the gold **Key** badge.
+- **Bin** opens the recycle bin. The ⛶ button bottom-left re-centres the view.
 - **Ready / Blocked / Done** filters highlight tasks by status. Due dates show on
   each card; red means overdue.
 
@@ -183,9 +198,11 @@ A healthy project returns **one row**: `OK. Admins: …`. Any row starting with
 - **Undo** (top bar, or Ctrl+Z / Cmd+Z, or the Undo button on a notification)
   reverses your last change: moves, tidy, new tasks, lines, completing,
   reopening, dates, edits, assignments, links and binning.
-- **Timeline** shows tasks with dates as bars, grouped by workstream, with a
-  line for today. Switch between Days and Weeks. A ⚠ means a task starts before
-  something it waits on is due.
+- **Timeline** shows every task with dates on one timeline, in date order,
+  with a line for today. Arrows run from each task to the tasks that depend on
+  it; a **dashed red** arrow means a task is scheduled to start before what it
+  waits on is due. Hover or select a task to highlight its arrows. Switch
+  between Days and Weeks, or turn on **Group by workstream**.
 - **My tasks** lists your work soonest-due first, plus unassigned tasks that are
   ready for someone to pick up.
 - **Activity** is the team's history. Filter it by person or to your own tasks;
@@ -195,6 +212,8 @@ A healthy project returns **one row**: `OK. Admins: …`. Any row starting with
 - **Pictures and videos in chat:** click **Attach**, drag files onto a
   discussion, or paste a screenshot. Up to 10 files per message, 20 MB each.
   Big photos are shrunk before upload. Click a picture to see it full size.
+  Files stay until the message is deleted. For privacy, links to them only work
+  inside the app and expire after an hour, so share the task, not a file link.
 - **Themes:** Night shift, Daylight or Graphite, from the menu under your name.
   "Match device" follows your phone or computer's light/dark setting.
 - **On phones** the views move to a bar along the bottom, and a task opens full
@@ -209,7 +228,7 @@ supabase/
   migrations/             Tables, row-level security, triggers, functions, realtime
   seed.sql                Hydrotest starter tasks
   security_check.sql      Self-check to run in the Supabase SQL editor
-  tests/schema.test.mjs   132 tests of every rule (npm run test:db)
+  tests/schema.test.mjs   154 tests of every rule (npm run test:db)
 src/
   App.jsx                 Sign-in gate, views, undo, shared state
   styles.css              All styling; the three themes are at the top
@@ -221,6 +240,8 @@ src/
     dates.js              Calendar dates, due labels, "3h ago"
     activity.js           Turns history rows into sentences
     undo.js               Undo stack
+    confirm.jsx           In-app confirmation dialogs
+    roles.js              Member / lead / admin / owner helpers
     theme.js              Theme choice
     toast.jsx             Notifications (with Undo button)
   hooks/

@@ -19,7 +19,8 @@ import { useToast } from '../lib/toast.jsx';
 
 const nodeTypes = { task: TaskNode };
 const edgeTypes = { dependency: DependencyEdge };
-const FIT = { padding: 0.15, duration: 300 };
+// Leave room for the filter bar (top), zoom buttons (left) and mini-map (right).
+const FIT = { padding: { top: '76px', right: '232px', bottom: '36px', left: '60px' }, duration: 300 };
 // On phones, don't zoom out so far that cards are unreadable; centre instead and let people pan.
 const FIT_MOBILE = { padding: 0.1, duration: 300, minZoom: 0.55 };
 
@@ -34,6 +35,8 @@ export default function TaskTree({
   focus,
   isMobile,
   theme,
+  hideDone,
+  onHideDone,
   run,
 }) {
   const toast = useToast();
@@ -97,14 +100,29 @@ export default function TaskTree({
   // database whenever it changes, except for whatever is being dragged right now.
   const [nodes, setNodes, onNodesChange] = useNodesState([]);
 
+  // "Hide done" removes completed tasks (and their lines) from the canvas.
+  const visibleTasks = useMemo(
+    () => (hideDone ? data.tasks.filter((t) => !t.completed_at) : data.tasks),
+    [data.tasks, hideDone],
+  );
+  const visibleDeps = useMemo(() => {
+    if (!hideDone) return data.dependencies;
+    const ids = new Set(visibleTasks.map((t) => t.id));
+    return data.dependencies.filter((d) => ids.has(d.prerequisite_id) && ids.has(d.dependent_id));
+  }, [data.dependencies, visibleTasks, hideDone]);
+
+  useEffect(() => {
+    if (hideDone && filter === 'done') setFilter('all');
+  }, [hideDone, filter]);
+
   useEffect(() => {
     setNodes((prev) => {
       const prevById = new Map(prev.map((n) => [n.id, n]));
-      return data.tasks.map((task) => {
+      return visibleTasks.map((task) => {
         const id = String(task.id);
         const old = prevById.get(id);
         const info = analysis.get(task.id);
-        const dimmed = filter !== 'all' && info?.status !== filter;
+        const dimmed = filter === 'key' ? !task.flagged : filter !== 'all' && info?.status !== filter;
         return {
           id,
           type: 'task',
@@ -122,11 +140,11 @@ export default function TaskTree({
         };
       });
     });
-  }, [data.tasks, analysis, assigneesByTask, selectedId, filter, onNewTask, setNodes]);
+  }, [visibleTasks, analysis, assigneesByTask, selectedId, filter, onNewTask, setNodes]);
 
   const edges = useMemo(
     () =>
-      data.dependencies.map((d) => {
+      visibleDeps.map((d) => {
         const id = `${d.prerequisite_id}-${d.dependent_id}`;
         const highlighted = d.prerequisite_id === selectedId || d.dependent_id === selectedId;
         const colour = highlighted ? colours.active : colours.edge;
@@ -141,7 +159,7 @@ export default function TaskTree({
           data: { prerequisiteId: d.prerequisite_id, dependentId: d.dependent_id, highlighted, onInsert, onRemove },
         };
       }),
-    [data.dependencies, selectedId, selectedEdge, colours, onInsert, onRemove],
+    [visibleDeps, selectedId, selectedEdge, colours, onInsert, onRemove],
   );
 
   // Centre on a task when asked (opened from elsewhere, or just created).
@@ -163,10 +181,11 @@ export default function TaskTree({
     const left = t.x * zoom + x;
     const top = t.y * zoom + y;
     const margin = 24;
+    const minimap = 232; // keep clear of the mini-map in the bottom-right corner
     const out =
-      left < margin ||
+      left < margin + 40 ||
       top < margin + 50 ||
-      left + NODE_W * zoom > width - margin ||
+      left + NODE_W * zoom > width - minimap ||
       top + NODE_H * zoom > height - margin;
     if (out) setCenter(t.x + NODE_W / 2, t.y + NODE_H / 2, { zoom, duration: 300 });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -264,10 +283,11 @@ export default function TaskTree({
   }
 
   const counts = useMemo(() => {
-    const c = { ready: 0, blocked: 0, done: 0 };
+    const c = { ready: 0, blocked: 0, done: 0, key: 0 };
     for (const i of analysis.values()) c[i.status]++;
+    c.key = data.tasks.filter((t) => t.flagged).length;
     return c;
-  }, [analysis]);
+  }, [analysis, data.tasks]);
 
   return (
     <div className="canvas" ref={wrapper}>
@@ -295,7 +315,7 @@ export default function TaskTree({
         minZoom={0.15}
         maxZoom={1.75}
         fitView
-        fitViewOptions={isMobile ? FIT_MOBILE : { padding: 0.15 }}
+        fitViewOptions={isMobile ? FIT_MOBILE : FIT}
         forceColorMode={theme === 'day' ? 'light' : 'dark'}
       >
         <Background gap={24} size={1.2} color="var(--dots)" />
@@ -312,10 +332,11 @@ export default function TaskTree({
           <span className="canvas-title">Dependency tree</span>
           <div className="filters" role="group" aria-label="Highlight by status">
             {[
-              ['all', 'All', data.tasks.length],
+              ['all', 'All', visibleTasks.length],
               ['ready', 'Ready', counts.ready],
               ['blocked', 'Blocked', counts.blocked],
-              ['done', 'Done', counts.done],
+              ...(hideDone ? [] : [['done', 'Done', counts.done]]),
+              ...(counts.key ? [['key', 'Key', counts.key]] : []),
             ].map(([key, label, n]) => (
               <button
                 key={key}
@@ -323,10 +344,21 @@ export default function TaskTree({
                 aria-pressed={filter === key}
                 onClick={() => setFilter(key)}
               >
+                {key === 'key' && <Icon name="flag" size={12} />}
                 {label} <span className="filter-count">{n}</span>
               </button>
             ))}
           </div>
+          <span className="bar-divider" aria-hidden="true" />
+          <button
+            className={`filter hide-done ${hideDone ? 'active' : ''}`}
+            aria-pressed={hideDone}
+            onClick={() => onHideDone(!hideDone)}
+            title={hideDone ? 'Show completed tasks' : 'Hide completed tasks'}
+          >
+            <Icon name={hideDone ? 'eyeOff' : 'eye'} size={14} />
+            {hideDone ? `${counts.done} done hidden` : 'Hide done'}
+          </button>
         </Panel>
         <Panel position="top-right" className="canvas-actions">
           <button className="ghost-button" onClick={tidy} title="Arrange the tree neatly and centre it">
@@ -349,6 +381,12 @@ export default function TaskTree({
         <button className="fab primary" onClick={newIndependentTask} aria-label="New task">
           <Icon name="plus" size={24} />
         </button>
+      )}
+      {visibleTasks.length === 0 && data.tasks.length > 0 && (
+        <div className="canvas-empty">
+          <p>Every task is done.</p>
+          <button onClick={() => onHideDone(false)}>Show completed tasks</button>
+        </div>
       )}
       {data.tasks.length === 0 && (
         <div className="canvas-empty">

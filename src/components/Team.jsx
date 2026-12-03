@@ -1,19 +1,21 @@
 import { useCallback, useEffect, useState } from 'react';
-import { inviteMember, listInvites, removeMember, revokeInvite, setMemberRole } from '../lib/actions.js';
+import {
+  inviteMember,
+  listInvites,
+  removeMember,
+  revokeInvite,
+  setMemberRole,
+  transferOwnership,
+} from '../lib/actions.js';
 import { timeAgo } from '../lib/dates.js';
 import { useToast } from '../lib/toast.jsx';
+import { useConfirm } from '../lib/confirm.jsx';
+import { ROLE_HELP, ROLE_LABEL, isAdmin as isAdminRole, isLead as isLeadRole, isOwner as isOwnerRole, roleRank } from '../lib/roles.js';
 import { Avatar } from './Header.jsx';
+import Icon from './Icons.jsx';
 
-const ROLES = {
-  member: 'Member',
-  lead: 'Lead',
-  admin: 'Admin',
-};
-const ROLE_HELP = {
-  member: 'Can create, edit, connect and complete tasks, and chat.',
-  lead: 'Also assigns anyone, deletes from the bin, removes any message or link, and invites members.',
-  admin: 'Also changes roles, invites leads and admins, and removes people.',
-};
+// Roles an admin can hand out. "Owner" only moves by handing over ownership.
+const ASSIGNABLE = ['member', 'lead', 'admin'];
 
 function lastSeen(p, presence) {
   const state = presence.get(p.id);
@@ -25,8 +27,10 @@ function lastSeen(p, presence) {
 
 export default function Team({ profiles, data, analysis, presence, me, onShowActivity, run }) {
   const toast = useToast();
-  const isAdmin = me.role === 'admin';
-  const isLead = me.role !== 'member';
+  const confirm = useConfirm();
+  const isAdmin = isAdminRole(me);
+  const isLead = isLeadRole(me);
+  const isOwner = isOwnerRole(me);
   const [invites, setInvites] = useState([]);
   const [email, setEmail] = useState('');
   const [role, setRole] = useState('member');
@@ -76,14 +80,66 @@ export default function Team({ profiles, data, analysis, presence, me, onShowAct
       await navigator.clipboard.writeText(text);
       toast('Invite message copied. Paste it into a text or email.');
     } catch {
-      window.prompt('Copy this invite message:', text);
+      await confirm({
+        title: 'Invite message',
+        message: 'Copy this and send it to them:',
+        children: <textarea className="copy-box" readOnly value={text} rows={3} onFocus={(e) => e.target.select()} />,
+        confirmLabel: 'Done',
+        hideCancel: true,
+      });
     }
+  }
+
+  async function changeRole(p, next) {
+    if (next === p.role) return;
+    const ok = await confirm({
+      title: `Make ${p.name} ${ROLE_LABEL[next].toLowerCase()}?`,
+      message: ROLE_HELP[next],
+      confirmLabel: `Make ${ROLE_LABEL[next].toLowerCase()}`,
+      tone: roleRank(next) < roleRank(p.role) ? 'warning' : 'default',
+    });
+    if (!ok) return;
+    run(() => setMemberRole(p.id, next), `${p.name} is now ${ROLE_LABEL[next].toLowerCase()}.`);
+  }
+
+  async function remove(p) {
+    const ok = await confirm({
+      title: `Remove ${p.name}?`,
+      message: 'They lose access straight away. Their tasks, messages and history stay.',
+      confirmLabel: 'Remove from team',
+      tone: 'danger',
+    });
+    if (!ok) return;
+    run(() => removeMember(p.id), `${p.name} removed.`).then(loadInvites);
+  }
+
+  async function handOver(p) {
+    const ok = await confirm({
+      title: `Make ${p.name} the owner?`,
+      message: `${p.name} gets full access and can't be removed. You'll become an admin, and only ${p.name} could make you owner again.`,
+      confirmLabel: 'Hand over ownership',
+      tone: 'danger',
+    });
+    if (!ok) return;
+    run(() => transferOwnership(p.id), `${p.name} is now the owner.`);
+  }
+
+  async function cancelInvite(inv) {
+    const ok = await confirm({
+      title: 'Cancel this invite?',
+      message: `${inv.email} won't be able to sign in unless you invite them again.`,
+      confirmLabel: 'Cancel invite',
+      cancelLabel: 'Keep invite',
+      tone: 'danger',
+    });
+    if (!ok) return;
+    run(() => revokeInvite(inv.email), 'Invite cancelled.').then(loadInvites);
   }
 
   const sorted = [...profiles].sort(
     (a, b) =>
+      roleRank(b.role) - roleRank(a.role) ||
       (presence.has(b.id) ? 1 : 0) - (presence.has(a.id) ? 1 : 0) ||
-      ['admin', 'lead', 'member'].indexOf(a.role) - ['admin', 'lead', 'member'].indexOf(b.role) ||
       a.name.localeCompare(b.name),
   );
 
@@ -110,20 +166,18 @@ export default function Team({ profiles, data, analysis, presence, me, onShowAct
                 required
               />
               <select value={role} onChange={(e) => setRole(e.target.value)} aria-label="Role">
-                {Object.entries(ROLES)
-                  .filter(([k]) => isAdmin || k === 'member')
-                  .map(([k, v]) => (
-                    <option key={k} value={k}>
-                      {v}
-                    </option>
-                  ))}
+                {ASSIGNABLE.filter((k) => isAdmin || k === 'member').map((k) => (
+                  <option key={k} value={k}>
+                    {ROLE_LABEL[k]}
+                  </option>
+                ))}
               </select>
               <button type="submit" className="primary">
                 Invite
               </button>
             </form>
             <p className="muted small role-help">
-              <strong>{ROLES[role]}:</strong> {ROLE_HELP[role]}
+              <strong>{ROLE_LABEL[role]}:</strong> {ROLE_HELP[role]}
             </p>
             {error && <p className="form-error">{error}</p>}
           </section>
@@ -131,63 +185,62 @@ export default function Team({ profiles, data, analysis, presence, me, onShowAct
 
         <h2 className="group-title">Members</h2>
         <ul className="member-list">
-          {sorted.map((p) => (
-            <li key={p.id} className="member">
-              <Avatar person={p} presence={presence} size="lg" />
-              <div className="member-main">
-                <div className="member-name">
-                  <strong>{p.name}</strong>
-                  {p.id === me.id && <span className="muted small"> (you)</span>}
+          {sorted.map((p) => {
+            const theirsIsOwner = p.role === 'owner';
+            return (
+              <li key={p.id} className={`member ${theirsIsOwner ? 'is-owner' : ''}`}>
+                <Avatar person={p} presence={presence} size="lg" />
+                <div className="member-main">
+                  <div className="member-name">
+                    <strong>{p.name}</strong>
+                    {p.id === me.id && <span className="muted small"> (you)</span>}
+                  </div>
+                  {p.status_text && <div className="member-status">"{p.status_text}"</div>}
+                  <div className="muted small">
+                    {lastSeen(p, presence)} · {openCount(p.id)} open task{openCount(p.id) === 1 ? '' : 's'}
+                  </div>
+                  <div className="muted small member-email">{p.email}</div>
                 </div>
-                {p.status_text && <div className="member-status">"{p.status_text}"</div>}
-                <div className="muted small">
-                  {lastSeen(p, presence)} · {openCount(p.id)} open task{openCount(p.id) === 1 ? '' : 's'}
-                </div>
-                <div className="muted small member-email">{p.email}</div>
-              </div>
-              <div className="member-actions">
-                {isAdmin ? (
-                  <select
-                    value={p.role}
-                    aria-label={`Role for ${p.name}`}
-                    onChange={(e) => {
-                      const next = e.target.value;
-                      if (next === p.role) return;
-                      if (!window.confirm(`Make ${p.name} ${ROLES[next].toLowerCase()}?\n\n${ROLE_HELP[next]}`)) return;
-                      run(() => setMemberRole(p.id, next), `${p.name} is now ${ROLES[next].toLowerCase()}.`);
-                    }}
-                  >
-                    {Object.entries(ROLES).map(([k, v]) => (
-                      <option key={k} value={k}>
-                        {v}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <span className={`role-chip role-${p.role}`}>{ROLES[p.role]}</span>
-                )}
-                <button className="small-button" onClick={() => onShowActivity(p.id)}>
-                  Activity
-                </button>
-                {isAdmin && p.id !== me.id && (
-                  <button
-                    className="small-button danger-text"
-                    onClick={() => {
-                      if (
-                        !window.confirm(
-                          `Remove ${p.name} from the team?\n\nThey lose access straight away. Their tasks, messages and history stay.`,
-                        )
-                      )
-                        return;
-                      run(() => removeMember(p.id), `${p.name} removed.`).then(loadInvites);
-                    }}
-                  >
-                    Remove
+                <div className="member-actions">
+                  {isAdmin && !theirsIsOwner ? (
+                    <select
+                      value={p.role}
+                      aria-label={`Role for ${p.name}`}
+                      onChange={(e) => changeRole(p, e.target.value)}
+                    >
+                      {ASSIGNABLE.map((k) => (
+                        <option key={k} value={k}>
+                          {ROLE_LABEL[k]}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <span className={`role-chip role-${p.role}`}>
+                      {theirsIsOwner && <Icon name="crown" size={12} />} {ROLE_LABEL[p.role]}
+                    </span>
+                  )}
+                  <button className="small-button" onClick={() => onShowActivity(p.id)}>
+                    Activity
                   </button>
-                )}
-              </div>
-            </li>
-          ))}
+                  {isOwner && p.id !== me.id && (
+                    <button className="small-button" onClick={() => handOver(p)} title="Hand over ownership">
+                      Make owner
+                    </button>
+                  )}
+                  {isAdmin && p.id !== me.id && !theirsIsOwner && (
+                    <button className="small-button danger-text" onClick={() => remove(p)}>
+                      Remove
+                    </button>
+                  )}
+                  {theirsIsOwner && p.id !== me.id && (
+                    <span className="muted small owner-lock" title="The owner can't be removed or demoted">
+                      <Icon name="lock" size={14} /> Protected
+                    </span>
+                  )}
+                </div>
+              </li>
+            );
+          })}
         </ul>
 
         {isLead && invites.length > 0 && (
@@ -200,7 +253,7 @@ export default function Team({ profiles, data, analysis, presence, me, onShowAct
                   <div className="member-main">
                     <strong>{inv.email}</strong>
                     <div className="muted small">
-                      {ROLES[inv.role]} · invited {timeAgo(inv.added_at)}
+                      {ROLE_LABEL[inv.role]} · invited {timeAgo(inv.added_at)}
                     </div>
                   </div>
                   <div className="member-actions">
@@ -208,10 +261,7 @@ export default function Team({ profiles, data, analysis, presence, me, onShowAct
                       Copy invite
                     </button>
                     {(isAdmin || inv.role === 'member') && (
-                      <button
-                        className="small-button danger-text"
-                        onClick={() => run(() => revokeInvite(inv.email), 'Invite cancelled.').then(loadInvites)}
-                      >
+                      <button className="small-button danger-text" onClick={() => cancelInvite(inv)}>
                         Cancel
                       </button>
                     )}
@@ -224,10 +274,10 @@ export default function Team({ profiles, data, analysis, presence, me, onShowAct
 
         <h2 className="group-title">What each role can do</h2>
         <dl className="role-table">
-          {Object.entries(ROLES).map(([k, v]) => (
+          {['member', 'lead', 'admin', 'owner'].map((k) => (
             <div key={k}>
               <dt>
-                <span className={`role-chip role-${k}`}>{v}</span>
+                <span className={`role-chip role-${k}`}>{ROLE_LABEL[k]}</span>
               </dt>
               <dd className="muted small">{ROLE_HELP[k]}</dd>
             </div>

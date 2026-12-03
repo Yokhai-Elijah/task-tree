@@ -10,6 +10,7 @@ const migration = readFileSync(`${root}/supabase/migrations/20261118000000_init.
 const attachmentsMigration = readFileSync(`${root}/supabase/migrations/20261120000000_chat_attachments.sql`, 'utf8');
 const teamMigration = readFileSync(`${root}/supabase/migrations/20261128000000_dates_activity_bin_team.sql`, 'utf8');
 const hardening = readFileSync(`${root}/supabase/migrations/20261129000000_security_hardening.sql`, 'utf8');
+const ownerMigration = readFileSync(`${root}/supabase/migrations/20261202000000_owner_and_key_tasks.sql`, 'utf8');
 const securityCheck = readFileSync(`${root}/supabase/security_check.sql`, 'utf8');
 const seed = readFileSync(`${root}/supabase/seed.sql`, 'utf8');
 
@@ -328,6 +329,61 @@ ok('you cannot set someone else\'s status', (await as(a, `update profiles set st
 await expectError('you cannot set your own last-seen time directly', () => as(a, `update profiles set last_seen_at = now() where id = $1`, [a]), 'permission denied');
 
 
+
+// ===================== OWNER ROLE AND KEY TASKS (upgrading a live project) =====================
+await db.exec(ownerMigration);
+ok('upgrade makes the earliest admin the owner',
+  (await db.query(`select role from profiles where id = $1`, [admin])).rows[0].role === 'owner' &&
+  (await db.query(`select role from allowed_emails where email = 'admin@example.com'`)).rows[0].role === 'owner');
+const owner = admin;
+await as(owner, `select invite_member('second.admin@example.com', 'admin')`);
+const admin2 = await mk('second.admin@example.com', 'Sam Second');
+ok('owner has admin powers (invited an admin)', (await db.query(`select role from profiles where id = $1`, [admin2])).rows[0].role === 'admin');
+
+await expectError('admin cannot demote the owner', () => as(admin2, `select set_member_role($1, 'member')`, [owner]), "owner's role can't be changed");
+await expectError('admin cannot remove the owner', () => as(admin2, `select remove_member($1)`, [owner]), "owner can't be removed");
+await expectError('admin cannot make someone owner', () => as(admin2, `select set_member_role($1, 'owner')`, [a]), 'Only the owner');
+await expectError('admin cannot invite an owner', () => as(admin2, `select invite_member('x2@example.com', 'owner')`), 'Unknown role');
+ok("admin cannot edit the owner's invite row", (await as(admin2, `update allowed_emails set role = 'member' where email = 'admin@example.com' returning email`)).rows.length === 0);
+ok("admin cannot delete the owner's invite row", (await as(admin2, `delete from allowed_emails where email = 'admin@example.com' returning email`)).rows.length === 0);
+await expectError('admin cannot add an owner invite directly', () => as(admin2, `insert into allowed_emails (email, role) values ('x3@example.com', 'owner')`), 'row-level security');
+await expectError('nobody can call transfer_ownership except the owner', () => as(admin2, `select transfer_ownership($1)`, [admin2]), 'Only the owner');
+await expectError('there can only be one owner', () => db.query(`update profiles set role = 'owner' where id = $1`, [admin2]), 'profiles_one_owner');
+
+await as(owner, `select set_member_role($1, 'admin')`, [b]);
+await as(admin2, `select set_member_role($1, 'lead')`, [b]);
+ok('admins can still demote other admins', (await db.query(`select role from profiles where id = $1`, [b])).rows[0].role === 'lead');
+await as(admin2, `select set_member_role($1, 'member')`, [admin2]);
+ok('an admin can step down (the owner always remains)', (await db.query(`select role from profiles where id = $1`, [admin2])).rows[0].role === 'member');
+await as(owner, `select set_member_role($1, 'admin')`, [admin2]);
+
+// key tasks
+const keyTask = (await as(a, `select * from create_task('Key probe')`)).rows[0];
+await expectError('member cannot flag a key task', () => as(a, `update tasks set flagged = true where id = $1`, [keyTask.id]), 'Only admins');
+await expectError('lead cannot flag a key task', () => as(lead, `update tasks set flagged = true where id = $1`, [keyTask.id]), 'Only admins');
+await as(admin2, `update tasks set flagged = true, flagged_by = $2 where id = $1`, [keyTask.id, a]);
+const flaggedRow = (await db.query(`select flagged, flagged_by, flagged_at from tasks where id = $1`, [keyTask.id])).rows[0];
+ok('admin can flag; who flagged it is stamped by the server', flaggedRow.flagged && flaggedRow.flagged_by === admin2 && flaggedRow.flagged_at !== null, JSON.stringify(flaggedRow));
+ok('flagging is logged', (await lastActivity(keyTask.id)).verb === 'flagged');
+await as(a, `update tasks set title = 'Key probe renamed' where id = $1`, [keyTask.id]);
+ok('members can still edit a flagged task without losing the flag', (await db.query(`select flagged from tasks where id = $1`, [keyTask.id])).rows[0].flagged);
+await as(owner, `update tasks set flagged = false where id = $1`, [keyTask.id]);
+ok('owner can clear a flag', (await db.query(`select flagged, flagged_by from tasks where id = $1`, [keyTask.id])).rows[0].flagged === false);
+const sneaky = (await as(admin2, `insert into tasks (title, flagged, flagged_by) values ('Sneaky', true, $1) returning flagged`, [a])).rows[0];
+ok('new tasks always start unflagged', sneaky.flagged === false);
+ok('owner has full access: can bin and delete any task', await (async () => {
+  await as(owner, `update tasks set deleted_at = now() where id = $1`, [keyTask.id]);
+  return (await as(owner, `delete from tasks where id = $1 returning id`, [keyTask.id])).rows.length === 1;
+})());
+
+// hand over ownership
+await as(owner, `select transfer_ownership($1)`, [admin2]);
+ok('owner can hand over ownership: new owner, old owner becomes admin',
+  (await db.query(`select role from profiles where id = $1`, [admin2])).rows[0].role === 'owner' &&
+  (await db.query(`select role from profiles where id = $1`, [owner])).rows[0].role === 'admin' &&
+  (await db.query(`select role from allowed_emails where email = 'second.admin@example.com'`)).rows[0].role === 'owner');
+await as(admin2, `select transfer_ownership($1)`, [owner]);
+
 // ===================== SECURITY: trying to break in =====================
 // --- sign-up: only confirmed emails get in ---
 await db.exec(`insert into allowed_emails (email, role) values ('invited.admin@example.com', 'admin')`);
@@ -390,7 +446,7 @@ await expectError('members cannot use broadcast messages (not part of the app)',
 
 // --- catalog-wide checks (same query you can run in Supabase) ---
 const findings = (await db.query(securityCheck)).rows.map((r) => r.finding);
-ok('security self-check: no problems, only the admin list', findings.length === 1 && findings[0].startsWith('OK. Admins:'), JSON.stringify(findings));
+ok('security self-check: no problems, only the owner/admin line', findings.length === 1 && findings[0].startsWith('OK. Owner: admin@example.com'), JSON.stringify(findings));
 // Prove the self-check isn't just always "OK": break things on purpose, then undo.
 const broken = await db.transaction(async (tx) => {
   await tx.query(`alter table public.tasks disable row level security`);
@@ -398,14 +454,15 @@ const broken = await db.transaction(async (tx) => {
   await tx.query(`grant execute on function public.invite_member(text, text) to anon`);
   await tx.query(`grant update (role) on public.profiles to authenticated`);
   await tx.query(`update storage.buckets set public = true where id = 'chat-uploads'`);
+  await tx.query(`update profiles set role = 'admin' where role = 'owner'`);
   const r = (await tx.query(securityCheck)).rows.map((x) => x.finding);
   await tx.rollback();
   return r;
 });
 ok('self-check catches each kind of mistake', ['without row-level security: tasks', 'access table: messages', 'signed-out visitors: invite_member',
-  'change roles directly', 'bucket is public'].every((needle) => broken.some((f) => f.includes(needle))), JSON.stringify(broken));
+  'change roles directly', 'bucket is public', 'no owner'].every((needle) => broken.some((f) => f.includes(needle))), JSON.stringify(broken));
 ok('…and the deliberate breakage was rolled back', (await db.query(securityCheck)).rows.length === 1);
-const rpcs = ['invite_member(text,text)', 'revoke_invite(text)', 'set_member_role(uuid,text)', 'remove_member(uuid)',
+const rpcs = ['transfer_ownership(uuid)', 'invite_member(text,text)', 'revoke_invite(text)', 'set_member_role(uuid,text)', 'remove_member(uuid)',
   'revert_completion(bigint[])', 'touch_last_seen()', 'log_activity(text,bigint,text,uuid,jsonb)', 'create_profile_for_auth_user(uuid,text,jsonb)'];
 const openToAnon = [];
 for (const f of rpcs) if ((await db.query(`select has_function_privilege('anon', 'public.${f}', 'execute') x`)).rows[0].x) openToAnon.push(f);

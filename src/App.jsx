@@ -60,6 +60,21 @@ function Workspace({ session }) {
   const [focus, setFocus] = useState(null); // { id, token } asks the canvas to centre on a task
   const [binOpen, setBinOpen] = useState(false);
   const [activityPerson, setActivityPerson] = useState('');
+  const [hideDone, setHideDoneState] = useState(() => {
+    try {
+      return localStorage.getItem('task-tree-hide-done') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const setHideDone = useCallback((v) => {
+    setHideDoneState(v);
+    try {
+      localStorage.setItem('task-tree-hide-done', v ? '1' : '0');
+    } catch {
+      /* private mode */
+    }
+  }, []);
   const [seenActivity, setSeenActivity] = useState(() => Number(localStorage.getItem(seenKey(session.user.id)) || 0));
 
   const me = data?.profiles.find((p) => p.id === session.user.id) ?? null;
@@ -240,6 +255,8 @@ function Workspace({ session }) {
                 focus={focus}
                 isMobile={isMobile}
                 theme={theme.theme}
+                hideDone={hideDone}
+                onHideDone={setHideDone}
                 run={run}
               />
             </ReactFlowProvider>
@@ -249,7 +266,14 @@ function Workspace({ session }) {
 
         {view === 'timeline' && (
           <div className={`work-layout ${panel ? 'with-panel' : ''}`}>
-            <Timeline data={team} analysis={analysis} selectedId={selectedId} onOpen={openTask} />
+            <Timeline
+              data={team}
+              analysis={analysis}
+              selectedId={selectedId}
+              onOpen={openTask}
+              hideDone={hideDone}
+              onHideDone={setHideDone}
+            />
             {panel}
           </div>
         )}

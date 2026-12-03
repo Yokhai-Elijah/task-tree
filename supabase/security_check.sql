@@ -1,5 +1,5 @@
 -- Security self-check. Paste into the Supabase SQL editor and run any time.
--- Healthy result: exactly ONE row, listing your admins. Any other row is a
+-- Healthy result: exactly ONE row, naming the owner and admins. Any other row is a
 -- problem to fix (or to ask about).
 
 select 'PROBLEM: table without row-level security: ' || tablename as finding
@@ -44,6 +44,11 @@ select 'PROBLEM: chat-uploads bucket is public'
 where exists (select 1 from storage.buckets where id = 'chat-uploads' and public)
 
 union all
-select 'OK. Admins: ' || coalesce(string_agg(email, ', ' order by email), 'NONE (add one!)')
+select 'PROBLEM: there is no owner. Make one with: update profiles set role = ''owner'' where email = ''you@example.com'';'
+where not exists (select 1 from public.profiles where role = 'owner')
+
+union all
+select 'OK. Owner: ' || coalesce((select email from public.profiles where role = 'owner'), 'none')
+    || ' · Admins: ' || coalesce(string_agg(email, ', ' order by email), 'none')
 from public.profiles
 where role = 'admin';

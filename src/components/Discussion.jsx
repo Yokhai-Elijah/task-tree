@@ -14,6 +14,9 @@ import {
 } from '../lib/attachments.js';
 import { Lightbox, MessageAttachments, PaperclipIcon, PendingFiles } from './Attachments.jsx';
 import { Avatar } from './Header.jsx';
+import { useConfirm } from '../lib/confirm.jsx';
+import { isLead } from '../lib/roles.js';
+import Icon from './Icons.jsx';
 
 const PAGE = 200;
 // Images get shrunk before upload, so only other files are checked up front.
@@ -30,6 +33,7 @@ function when(iso) {
 /** A live message thread with attachments. taskId = null is the team channel. */
 export default function Discussion({ taskId, profilesById, me, presence }) {
   const toast = useToast();
+  const confirm = useConfirm();
   const [messages, setMessages] = useState(null);
   const [text, setText] = useState('');
   const [pending, setPending] = useState([]); // { id, file, previewUrl }
@@ -79,18 +83,24 @@ export default function Discussion({ taskId, profilesById, me, presence }) {
   }, [taskId, toast]);
 
   // ---- Viewable links for pictures and videos ----
+  // Links are private and stop working after an hour, so they're renewed every
+  // few minutes while the thread is open. The files themselves don't expire.
   useEffect(() => {
-    if (!messages) return;
+    if (!messages) return undefined;
     const paths = messages.flatMap((m) =>
       (m.attachments ?? []).filter((a) => isImage(a.type) || isVideo(a.type)).map((a) => a.path),
     );
-    if (paths.length === 0) return;
+    if (paths.length === 0) return undefined;
     let cancelled = false;
-    signedLinks(paths).then((map) => {
-      if (!cancelled) setLinks(map);
-    });
+    const refreshLinks = () =>
+      signedLinks(paths).then((map) => {
+        if (!cancelled) setLinks(map);
+      });
+    refreshLinks();
+    const timer = setInterval(refreshLinks, 5 * 60 * 1000);
     return () => {
       cancelled = true;
+      clearInterval(timer);
     };
   }, [messages]);
 
@@ -208,7 +218,13 @@ export default function Discussion({ taskId, profilesById, me, presence }) {
   async function remove(m) {
     const n = m.attachments?.length ?? 0;
     const extra = n ? ` and its ${n === 1 ? 'attachment' : `${n} attachments`}` : '';
-    if (!window.confirm(`Delete this message${extra}?`)) return;
+    const ok = await confirm({
+      title: 'Delete message?',
+      message: `This message${extra} will be deleted for everyone.`,
+      confirmLabel: 'Delete',
+      tone: 'danger',
+    });
+    if (!ok) return;
     try {
       await deleteMessage(m);
       setMessages((prev) => prev.filter((p) => p.id !== m.id));
@@ -217,7 +233,7 @@ export default function Discussion({ taskId, profilesById, me, presence }) {
     }
   }
 
-  const canDelete = (m) => m.author_id === me.id || me.role !== 'member';
+  const canDelete = (m) => m.author_id === me.id || isLead(me);
   const sendLabel = progress
     ? `Uploading ${Math.min(progress.done + 1, progress.total)} of ${progress.total}…`
     : sending
@@ -261,6 +277,15 @@ export default function Discussion({ taskId, profilesById, me, presence }) {
 
       <form className="compose" onSubmit={send}>
         <PendingFiles items={pending} onRemove={removePending} disabled={sending} />
+        {pending.length > 0 && (
+          <p className="attach-note">
+            <Icon name="lock" size={13} />
+            <span>
+              Files are private to the team and stay until the message is deleted. Links to them only work inside the app
+              and expire after 1 hour, so share the task, not a file link.
+            </span>
+          </p>
+        )}
         <textarea
           value={text}
           onChange={(e) => setText(e.target.value)}

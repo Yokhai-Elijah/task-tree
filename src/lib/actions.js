@@ -132,6 +132,15 @@ export async function setMemberRole(userId, role) {
   return check(await supabase.rpc('set_member_role', { p_user: userId, p_role: role }));
 }
 
+export async function transferOwnership(userId) {
+  return check(await supabase.rpc('transfer_ownership', { p_user: userId }));
+}
+
+/** Flag or unflag a key task (admins only; the database checks). */
+export async function setFlag(id, flagged) {
+  return updateTask(id, { flagged });
+}
+
 export async function removeMember(userId) {
   return check(await supabase.rpc('remove_member', { p_user: userId }));
 }

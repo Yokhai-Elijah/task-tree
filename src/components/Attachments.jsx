@@ -71,7 +71,13 @@ export function MessageAttachments({ attachments, links, onOpenImage, onError })
       })}
 
       {files.map((a) => (
-        <button key={a.path} type="button" className="att-file" onClick={() => download(a, onError)} title="Download">
+        <button
+          key={a.path}
+          type="button"
+          className="att-file"
+          onClick={() => download(a, onError)}
+          title="Download (uses a private link that expires after 2 minutes)"
+        >
           <FileIcon />
           <span className="att-file-name">{a.name}</span>
           <span className="att-file-size">{formatBytes(a.size ?? 0)}</span>
@@ -133,7 +139,10 @@ export function Lightbox({ item, onClose, onError }) {
     >
       <img src={item.url} alt={item.attachment.name} />
       <div className="lightbox-bar">
-        <span className="lightbox-name">{item.attachment.name}</span>
+        <span className="lightbox-name">
+          {item.attachment.name}
+          <span className="lightbox-note">Private link · expires 1 hour after opening</span>
+        </span>
         <button type="button" onClick={() => download(item.attachment, onError)}>
           Download
         </button>

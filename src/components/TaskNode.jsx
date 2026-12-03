@@ -2,6 +2,7 @@ import { memo } from 'react';
 import { Handle, NodeToolbar, Position } from '@xyflow/react';
 import { STATUS_LABEL, TYPE_LABEL, initials } from '../lib/graph.js';
 import { dueInfo } from '../lib/dates.js';
+import Icon from './Icons.jsx';
 
 // Handles: drag from the TOP dot of a prerequisite to the BOTTOM dot of the task
 // it unlocks (or the other way round). React Flow always reports it as
@@ -23,7 +24,12 @@ function TaskNode({ data, selected }) {
 
       <Handle type="source" position={Position.Top} className="handle" title="Drag to the task this unlocks" />
 
-      <div className={`task-node type-${task.type} status-${status} ${selected ? 'is-selected' : ''}`}>
+      <div className={`task-node type-${task.type} status-${status} ${selected ? 'is-selected' : ''} ${task.flagged ? 'is-key' : ''}`}>
+        {task.flagged && (
+          <span className="key-badge" title="Key task">
+            <Icon name="flag" size={11} /> Key
+          </span>
+        )}
         <div className="task-node-tag">
           #{task.id} · {TYPE_LABEL[task.type] ?? task.type}
           {task.workstream ? ` · ${task.workstream}` : ''}

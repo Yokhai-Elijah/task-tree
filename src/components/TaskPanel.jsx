@@ -12,9 +12,12 @@ import {
   revertCompletion,
   setCompleted,
   setDates,
+  setFlag,
   unassign,
   updateTask,
 } from '../lib/actions.js';
+import { useConfirm } from '../lib/confirm.jsx';
+import { isAdmin as isAdminRole, isLead as isLeadRole } from '../lib/roles.js';
 import Discussion from './Discussion.jsx';
 import Icon from './Icons.jsx';
 import { Avatar } from './Header.jsx';
@@ -34,7 +37,7 @@ export default function TaskPanel({
 }) {
   const [tab, setTab] = useState('overview');
   const info = analysis.get(task.id);
-  const isLead = me.role !== 'member';
+  const isLead = isLeadRole(me);
   const due = dueInfo(task);
 
   return (
@@ -57,6 +60,15 @@ export default function TaskPanel({
       </div>
 
       <div className="panel-title-block">
+        {task.flagged && (
+          <div className="key-banner">
+            <Icon name="flag" size={15} /> Key task
+            <span className="muted small">
+              · flagged by {profilesById.get(task.flagged_by)?.name ?? 'an admin'}
+              {task.flagged_at ? ` ${timeAgo(task.flagged_at)}` : ''}
+            </span>
+          </div>
+        )}
         <h2 className="panel-title">{task.title}</h2>
         <div className="row wrap">
           <span className={`status-pill ${info.status}`}>{STATUS_LABEL[info.status]}</span>
@@ -121,14 +133,24 @@ function Overview({ task, info, data, analysis, profilesById, presence, me, isLe
   const links = data.task_links.filter((l) => l.task_id === task.id);
   const tasksById = new Map(data.tasks.map((t) => [t.id, t]));
 
-  function toggleComplete() {
+  const confirm = useConfirm();
+  const canFlag = isAdminRole(me);
+
+  async function toggleComplete() {
     const done = !task.completed_at;
     if (done) {
       if (info.status === 'blocked') {
         const open = info.prerequisites
           .filter((id) => !tasksById.get(id)?.completed_at)
           .map((id) => tasksById.get(id)?.title);
-        if (!window.confirm(`These prerequisites aren't done yet:\n\n• ${open.join('\n• ')}\n\nMark complete anyway?`)) return;
+        const ok = await confirm({
+          title: 'Mark complete anyway?',
+          message: `"${task.title}" is still waiting on ${open.length === 1 ? 'this task' : 'these tasks'}:`,
+          items: open,
+          confirmLabel: 'Mark complete',
+          tone: 'warning',
+        });
+        if (!ok) return;
       }
       run(() => setCompleted(task.id, true), 'Marked complete.', {
         undoLabel: `complete "${task.title}"`,
@@ -139,10 +161,15 @@ function Overview({ task, info, data, analysis, profilesById, presence, me, isLe
     // Reopening also reopens completed tasks that depend on this one.
     const above = completedDownstream(task.id, data.dependencies, tasksById);
     if (above.length) {
-      const names = above.map((id) => tasksById.get(id)?.title);
-      const ok = window.confirm(
-        `Reopening "${task.title}" also reopens ${above.length} completed task${above.length === 1 ? '' : 's'} that depend${above.length === 1 ? 's' : ''} on it:\n\n• ${names.join('\n• ')}\n\nContinue?`,
-      );
+      const ok = await confirm({
+        title: `Reopen ${above.length + 1} tasks?`,
+        message: `Reopening "${task.title}" also reopens the completed task${above.length === 1 ? '' : 's'} that depend${
+          above.length === 1 ? 's' : ''
+        } on it. You can undo this.`,
+        items: above.map((id) => tasksById.get(id)?.title),
+        confirmLabel: 'Reopen all',
+        tone: 'warning',
+      });
       if (!ok) return;
     }
     run(
@@ -152,8 +179,14 @@ function Overview({ task, info, data, analysis, profilesById, presence, me, isLe
     );
   }
 
-  function moveToBin() {
-    if (!window.confirm(`Move "${task.title}" to the bin? You can restore it from the Bin later.`)) return;
+  async function moveToBin() {
+    const ok = await confirm({
+      title: 'Move to the bin?',
+      message: `"${task.title}" and its lines will be hidden from the tree. You can restore it from the Bin.`,
+      confirmLabel: 'Move to bin',
+      tone: 'danger',
+    });
+    if (!ok) return;
     run(
       async () => {
         await binTask(task.id);
@@ -162,6 +195,14 @@ function Overview({ task, info, data, analysis, profilesById, presence, me, isLe
       'Moved to the bin.',
       { undoLabel: `bin "${task.title}"`, undo: () => restoreTask(task.id) },
     );
+  }
+
+  function toggleFlag() {
+    const next = !task.flagged;
+    run(() => setFlag(task.id, next), next ? 'Flagged as a key task.' : 'Key flag removed.', {
+      undoLabel: next ? `flag "${task.title}"` : `unflag "${task.title}"`,
+      undo: () => setFlag(task.id, !next),
+    });
   }
 
   return (
@@ -174,6 +215,11 @@ function Overview({ task, info, data, analysis, profilesById, presence, me, isLe
       >
         {task.completed_at ? '↶ Reopen task' : '✓ Mark complete'}
       </button>
+      {canFlag && (
+        <button className={`wide flag-button ${task.flagged ? 'active' : ''}`} onClick={toggleFlag}>
+          <Icon name="flag" size={16} /> {task.flagged ? 'Remove key flag' : 'Flag as key task'}
+        </button>
+      )}
 
       <Section title="Dates">
         <Dates task={task} run={run} />

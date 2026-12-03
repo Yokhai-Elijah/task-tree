@@ -3,10 +3,13 @@ import { binTask, purgeTask, restoreTask } from '../lib/actions.js';
 import { TYPE_LABEL } from '../lib/graph.js';
 import { timeAgo } from '../lib/dates.js';
 import Icon from './Icons.jsx';
+import { useConfirm } from '../lib/confirm.jsx';
+import { isLead as isLeadRole } from '../lib/roles.js';
 
 export default function BinDialog({ binned, profilesById, me, onClose, onRestored, run }) {
   const dialog = useRef(null);
-  const isLead = me.role !== 'member';
+  const isLead = isLeadRole(me);
+  const confirm = useConfirm();
 
   useEffect(() => {
     dialog.current.showModal();
@@ -26,13 +29,25 @@ export default function BinDialog({ binned, profilesById, me, onClose, onRestore
     });
   }
 
-  function purge(t) {
-    if (!window.confirm(`Permanently delete "${t.title}", its discussion and its files? This can't be undone.`)) return;
+  async function purge(t) {
+    const ok = await confirm({
+      title: 'Delete for good?',
+      message: `"${t.title}", its discussion and its files will be permanently deleted. This can't be undone.`,
+      confirmLabel: 'Delete for good',
+      tone: 'danger',
+    });
+    if (!ok) return;
     run(() => purgeTask(t.id), 'Deleted for good.');
   }
 
-  function emptyBin() {
-    if (!window.confirm(`Permanently delete all ${binned.length} tasks in the bin? This can't be undone.`)) return;
+  async function emptyBin() {
+    const ok = await confirm({
+      title: 'Empty the bin?',
+      message: `All ${binned.length} tasks in the bin, with their discussions and files, will be permanently deleted. This can't be undone.`,
+      confirmLabel: 'Empty bin',
+      tone: 'danger',
+    });
+    if (!ok) return;
     run(async () => {
       for (const t of binned) await purgeTask(t.id);
     }, 'Bin emptied.');

@@ -1,6 +1,7 @@
 import { STATUS_LABEL, TYPE_LABEL } from '../lib/graph.js';
 import { assign, unassign } from '../lib/actions.js';
 import { dueInfo } from '../lib/dates.js';
+import Icon from './Icons.jsx';
 
 // Soonest due first; tasks without a due date last.
 const byDue = (a, b) => (a.due_date ?? '9999') .localeCompare(b.due_date ?? '9999') || a.id - b.id;
@@ -70,7 +71,14 @@ function TaskCardMain({ task, onOpen, children }) {
         #{task.id} · {TYPE_LABEL[task.type]}
         {task.workstream && ` · ${task.workstream}`}
       </span>
-      <span className="task-card-title">{task.title}</span>
+      <span className="task-card-title">
+        {task.flagged && (
+          <span className="key-badge inline" title="Key task">
+            <Icon name="flag" size={11} /> Key
+          </span>
+        )}
+        {task.title}
+      </span>
       {due.tone && due.tone !== 'done' && <span className={`due-chip ${due.tone}`}>{due.label}</span>}
       {children}
     </button>

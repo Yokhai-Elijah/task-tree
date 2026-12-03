@@ -2,7 +2,7 @@
 
 import { formatDate } from './dates.js';
 
-const ROLE = { member: 'a member', lead: 'a lead', admin: 'an admin' };
+const ROLE = { member: 'a member', lead: 'a lead', admin: 'an admin', owner: 'the owner' };
 
 /**
  * Returns { actor, text, task, extra } where `actor` is the person's name,
@@ -31,6 +31,10 @@ export function describeActivity(a, profilesById, meId, titleOf) {
       };
     case 'binned':
       return { actor, text: 'moved to the bin', task };
+    case 'flagged':
+      return { actor, text: 'flagged as a key task:', task };
+    case 'unflagged':
+      return { actor, text: 'removed the key flag from', task };
     case 'restored':
       return { actor, text: 'restored', task };
     case 'deleted':
